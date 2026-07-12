@@ -16,6 +16,45 @@ export interface GenerateResult {
 }
 
 const MAX_REVISIONS = 3;
+const MAX_STREAM_ATTEMPTS = 3;
+
+function isRateLimitError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "status" in error &&
+    error.status === 429
+  );
+}
+
+async function generateValidDraft(
+  behavior: MockBehavior,
+  state: MockState,
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= MAX_STREAM_ATTEMPTS; attempt += 1) {
+    let text: string;
+
+    try {
+      text = await mockStream(behavior, state);
+    } catch (error) {
+      if (isRateLimitError(error) && attempt < MAX_STREAM_ATTEMPTS) {
+        continue;
+      }
+      return false;
+    }
+
+    try {
+      extractJson(text);
+      return true;
+    } catch {
+      if (attempt === MAX_STREAM_ATTEMPTS) {
+        return false;
+      }
+    }
+  }
+
+  return false;
+}
 
 /**
  * Runs one content-generation pass: stream a draft, extract it, revise until it
@@ -28,21 +67,24 @@ const MAX_REVISIONS = 3;
 export async function generate(input: GenerateInput): Promise<GenerateResult> {
   const state: MockState = { calls: 0 };
 
-  // The model call can fail transiently (rate limits) or return a truncated
-  // stream. Right now a single hiccup takes down the whole run.
-  const text = await mockStream(input.behavior, state);
-  extractJson(text);
+  if (!(await generateValidDraft(input.behavior, state))) {
+    return { status: "error", attempts: 0 };
+  }
 
   // Revise until the draft passes review.
   let attempt = 0;
-  while (!input.reviewPasses(attempt) && attempt < 50) {
+  while (!input.reviewPasses(attempt)) {
+    if (attempt === MAX_REVISIONS) {
+      return { status: "error", attempts: attempt };
+    }
     attempt += 1;
   }
 
-  // Kick off the next stage and return.
-  void input.advanceToNextStage().catch(() => {
-    /* ignored */
-  });
+  try {
+    await input.advanceToNextStage();
+  } catch {
+    return { status: "error", attempts: attempt };
+  }
 
   return { status: "ok", attempts: attempt };
 }
